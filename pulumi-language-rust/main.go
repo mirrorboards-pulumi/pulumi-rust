@@ -215,7 +215,43 @@ func (host *rustLanguageHost) GetPluginInfo(ctx context.Context, req *pbempty.Em
 	return &pulumirpc.PluginInfo{Version: version.Version}, nil
 }
 
+// rustOptions are a Rust program's runtime options in Pulumi.yaml
+// (`runtime: {name: rust, options: {...}}`).
+type rustOptions struct {
+	// binary names a program built ahead of time, looked up as the Go host
+	// looks up its option of the same name: the host runs it instead of
+	// `cargo run`, so a run compiles nothing and needs no cargo.
+	binary string
+}
+
+// parseOptions reads the runtime options this host knows; an option of the
+// wrong type is an error, as in the Go host.
+func parseOptions(options map[string]any) (rustOptions, error) {
+	var opts rustOptions
+	if binary, ok := options["binary"]; ok {
+		text, ok := binary.(string)
+		if !ok {
+			return opts, errors.New("binary option must be a string")
+		}
+		opts.binary = text
+	}
+	return opts, nil
+}
+
 func (host *rustLanguageHost) About(ctx context.Context, req *pulumirpc.AboutRequest) (*pulumirpc.AboutResponse, error) {
+	opts, err := parseOptions(req.GetInfo().GetOptions().AsMap())
+	if err != nil {
+		return nil, err
+	}
+	// A prebuilt program runs without cargo, so cargo need not be there.
+	if opts.binary != "" {
+		bin, err := executable.FindExecutable(opts.binary)
+		if err != nil {
+			return nil, fmt.Errorf("unable to find '%s' executable: %w", opts.binary, err)
+		}
+		return &pulumirpc.AboutResponse{Executable: bin}, nil
+	}
+
 	cargo, err := executable.FindExecutable("cargo")
 	if err != nil {
 		return nil, err
@@ -237,16 +273,22 @@ func (host *rustLanguageHost) RuntimeOptionsPrompts(
 	return &pulumirpc.RuntimeOptionsResponse{}, nil
 }
 
-// Run executes a Rust Pulumi program with cargo run.
+// Run executes a Rust Pulumi program: the prebuilt executable the `binary`
+// option names, or the program's crate with cargo run.
 func (host *rustLanguageHost) Run(ctx context.Context, req *pulumirpc.RunRequest) (*pulumirpc.RunResponse, error) {
 	programDir := req.GetInfo().GetProgramDirectory()
+
+	opts, err := parseOptions(req.GetInfo().GetOptions().AsMap())
+	if err != nil {
+		return nil, err
+	}
 
 	env, err := constructRunEnv(req, host.engineAddress)
 	if err != nil {
 		return nil, err
 	}
 
-	cmd, err := cargoCommand(ctx, programDir, env, "run", "--quiet")
+	cmd, err := programCommand(ctx, opts, programDir, req.GetPwd(), env)
 	if err != nil {
 		return nil, err
 	}
@@ -269,6 +311,26 @@ func (host *rustLanguageHost) Run(ctx context.Context, req *pulumirpc.RunRequest
 		return &pulumirpc.RunResponse{Error: fmt.Sprintf("running program: %v", err)}, nil
 	}
 	return &pulumirpc.RunResponse{}, nil
+}
+
+// programCommand is the command that runs the program: the executable the
+// `binary` option names, in the working directory the engine gives as the
+// Go host runs its binary, or `cargo run` in the program's directory.
+func programCommand(
+	ctx context.Context, opts rustOptions, programDir, pwd string, env []string,
+) (*exec.Cmd, error) {
+	if opts.binary == "" {
+		return cargoCommand(ctx, programDir, env, "run", "--quiet")
+	}
+
+	bin, err := executable.FindExecutable(opts.binary)
+	if err != nil {
+		return nil, fmt.Errorf("unable to find '%s' executable: %w", opts.binary, err)
+	}
+	cmd := exec.CommandContext(ctx, bin)
+	cmd.Dir = pwd
+	cmd.Env = append(os.Environ(), env...)
+	return cmd, nil
 }
 
 // asExitError reports whether err is, or wraps, a process exit failure. A
